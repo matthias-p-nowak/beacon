@@ -1,2 +1,5 @@
 previous_work/
 tmp/
+www/lib/data/config.json
+www/lib/data/state.json
+www/lib/data/logs/*.log

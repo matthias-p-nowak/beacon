@@ -84,6 +84,7 @@ end
 
 ### Control flow
 
+- on very first start ever, generates a unique LUID (`client_id`) and persists it locally; reused on every subsequent start and included in every `/register` call
 - initialization: reads JSON config file
 - contacts rendezvous server, retrieves list of STUN servers
 - uses a random entry from the list to try to obtain public IP and port for the UDP access port
@@ -148,7 +149,8 @@ end
 - `$_SESSION` maintains the registered dashboard server and sensor client lists
 - Endpoints:
   - `/stun`: GET, returns JSON list of STUN servers
-  - `/register`: POST, body is JSON with `user`, `password`, `mode` (`sensor` | `server`), and `address` (STUN-identified UDP address)
+  - `/register`: POST, body is JSON with `user`, `password`, `mode` (`sensor` | `server`), `client_id` (a LUID generated once by the Go binary at its very first start and persisted locally, identifying this specific sensor/dashboard instance so multiple instances under the same user don't collide), and `address` (STUN-identified UDP address)
+- registrations are upserted keyed by `(user, mode, client_id)` and expire after a configurable TTL (default 1800s) if not refreshed
 
 ## Communication
 
