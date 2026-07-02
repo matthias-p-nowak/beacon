@@ -18,6 +18,36 @@ Participants:
   - for sensors, a list with each sensor's name and type (cpu load, mem usage, harddisk utilization, ping latency)
   - for dashboard servers, a list with type (matching sensor types) and a piecewise linear projection `[lb, up] -> [rgb1, rgb2]` of measurement values to color values
 
+## Common client/server implementation outline
+
+Package layout (Go module, `cmd/` + `internal/`):
+```
+internal/
+  config/     # load beacon.json, mode dispatch, credentials, per-mode lists
+  clientid/   # generate-once LUID, persisted alongside config; loaded at startup
+  stun/       # discover public IP:port via STUN, over the shared UDP socket
+  rendezvous/ # HTTP client for /stun and /register, request/response types
+  logging/    # hourly-rollover file logger + retention trim
+cmd/
+  beacon/     # main package: parses optional config path arg, dispatches to
+              # sensor or dashboard mode per config's "mode" field
+```
+
+Startup sequence (shared by both modes):
+1. Load config file (arg path or fixed `beacon.json`).
+2. Load-or-generate `client_id` (LUID) — generated once on the very first run, persisted next to config; every subsequent run reuses it.
+3. Init logger (hourly rollover, retention from config's logging section).
+4. Fetch STUN server list from rendezvous `/stun`.
+5. Bind the one local UDP socket that will be used for all subsequent traffic; pick a random STUN entry and discover the public IP/port **over that same socket**; retry a different entry (same socket) on failure; log the result.
+6. Call rendezvous `/register` with `user`, `password`, `mode`, `client_id`, `address`; store the returned opposite-mode peer list.
+7. Hand off into the mode-specific loop (sensor measure/send loop, or dashboard receive/SSE loop).
+
+STUN discovery must run over the same local UDP socket that later carries actual sensor↔dashboard measurement traffic: the public `ip:port` a NAT assigns is per-socket, so discovering it on one socket and then sending application data from a different one would break NAT traversal. The socket is bound once at startup and kept open for the process's lifetime — reused for the `/register` address and for all subsequent measurement/ack UDP traffic.
+
+The logging module matches the rendezvous server's PHP logger (`www/lib/Logger.php`) for consistency: JSON-line entries with `ts_ms`, one file per hour, retention trimmed via directory listing sorted by filename.
+
+The registration module is a thin HTTP client for the two rendezvous endpoints; re-registration is event-triggered (idle timeout, or a hello from an unknown peer — see the state diagram below), not interval-based.
+
 ## Sensor clients
 
 - maintain a list of registered dashboard servers
