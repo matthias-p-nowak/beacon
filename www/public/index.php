@@ -21,5 +21,5 @@ try {
     }
 } catch (Throwable $e) {
     Logger::get()->error('unhandled_exception', ['message' => $e->getMessage()]);
-    Http::errorResponse(500, 'internal_error');
+    Http::errorResponse(500, 'internal_error, see logfile');
 }

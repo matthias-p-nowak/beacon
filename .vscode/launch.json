@@ -1,0 +1,32 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    
+    {
+      "name": "PHP: Built-in server (rendezvous)",
+      "type": "php",
+      "request": "launch",
+      "runtimeArgs": [
+        "-dxdebug.mode=debug",
+        "-dxdebug.start_with_request=yes",
+        "-S",
+        "localhost:8000",
+        "-t",
+        "${workspaceFolder}/www/public",
+        "${workspaceFolder}/www/public/index.php"
+      ],
+      "program": "",
+      "cwd": "${workspaceFolder}",
+      "port": 9003
+    },
+    {
+      "name": "Go: Launch beacon (tmp/sensor.json)",
+      "type": "go",
+      "request": "launch",
+      "mode": "auto",
+      "program": "${workspaceFolder}/cmd/beacon",
+      "cwd": "${workspaceFolder}",
+      "args": ["tmp/sensor.json"]
+    }
+  ]
+}

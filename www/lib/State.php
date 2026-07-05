@@ -27,9 +27,11 @@ final class State
     /**
      * Upserts the (user, mode, client_id) entry and prunes entries older
      * than the TTL, all under one exclusive lock so GC never races a
-     * concurrent registration.
+     * concurrent registration. $addresses is the caller's full list of
+     * candidate addresses (local LAN + public), used to work around NAT
+     * hairpinning -- see docs/design.md's "NAT hairpinning" section.
      */
-    public function upsertAndPrune(string $user, string $mode, string $clientId, string $address, int $ttlSeconds): void
+    public function upsertAndPrune(string $user, string $mode, string $clientId, array $addresses, int $ttlSeconds): void
     {
         $fh = fopen($this->path, 'c+');
         if ($fh === false) {
@@ -54,7 +56,7 @@ final class State
             $found = false;
             foreach ($entries as &$entry) {
                 if ($entry['user'] === $user && $entry['mode'] === $mode && $entry['client_id'] === $clientId) {
-                    $entry['address'] = $address;
+                    $entry['addresses'] = $addresses;
                     $entry['last_seen'] = $now;
                     $found = true;
                     break;
@@ -67,7 +69,7 @@ final class State
                     'user' => $user,
                     'mode' => $mode,
                     'client_id' => $clientId,
-                    'address' => $address,
+                    'addresses' => $addresses,
                     'last_seen' => $now,
                 ];
             }
@@ -96,7 +98,7 @@ final class State
                 $out[] = [
                     'user' => $entry['user'],
                     'client_id' => $entry['client_id'],
-                    'address' => $entry['address'],
+                    'addresses' => $entry['addresses'],
                 ];
             }
         }
