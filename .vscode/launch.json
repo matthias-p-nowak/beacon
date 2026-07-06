@@ -1,7 +1,7 @@
 {
   "version": "0.2.0",
   "configurations": [
-    
+
     {
       "name": "PHP: Built-in server (rendezvous)",
       "type": "php",
@@ -20,13 +20,22 @@
       "port": 9003
     },
     {
-      "name": "Go: Launch beacon (tmp/sensor.json)",
+      "name": "Go: Launch Sensor (tmp/sensor.json)",
       "type": "go",
       "request": "launch",
       "mode": "auto",
       "program": "${workspaceFolder}/cmd/beacon",
       "cwd": "${workspaceFolder}",
       "args": ["tmp/sensor.json"]
+    },
+    {
+      "name": "Go: Launch Dashboard (tmp/dashboard.json)",
+      "type": "go",
+      "request": "launch",
+      "mode": "auto",
+      "program": "${workspaceFolder}/cmd/beacon",
+      "cwd": "${workspaceFolder}",
+      "args": ["tmp/dashboard.json"]
     }
   ]
 }

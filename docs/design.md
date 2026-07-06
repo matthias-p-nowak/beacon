@@ -75,6 +75,66 @@ If more than one candidate for a peer succeeds at once, the first address confir
 
 Ping/pong messages are prefixed with a fixed magic byte marker before the MessagePack body, so a stray/unrelated UDP packet landing on the socket (port scanner, some other application) isn't mistaken for a real peer message and doesn't trigger a spurious re-register. This is a robustness measure against accidental noise, not an authentication mechanism — `/register`'s user/password check is the actual security boundary; ping/pong only ever runs between addresses that already came from an authenticated registration.
 
+## Sensor types
+
+Sensor implementations are OS-dependent (separate Linux/Windows source, conditional compilation). Two principles apply across all types:
+
+- **Value scale**: each type reports in whatever unit is natural for it (load-average, kB, MB, ms, seconds) — not normalized to a uniform 0-100 scale. A dashboard type's `projection` bounds are interpreted per-type accordingly.
+- **Raw values, dashboard normalizes**: a sensor sends raw/absolute measured values, plus a small set of "fixed" context values once (not on every measurement) — e.g. CPU sends `num_cpu` once, harddisk sends total size once. Percentage/utilization math is the dashboard's responsibility, not precomputed sensor-side. The `log` type is the exception (see below) — a keyword count is meaningless without a time window baked in somewhere, and that window lives in the sensor, not the dashboard.
+
+Each sensor's config `type` has a short form and, on Linux/Windows, an internal implementation identifier (Linux: `-l` suffix, Windows: `-w` suffix, e.g. `cpu-l`/`cpu-w`) and sends a general description of itself alongside the configured server's OS and fixed values.
+
+### cpu load — `"cpu"`
+- Linux: the three standard load averages (1/5/15-minute).
+- Windows: via `GetSystemTimes()` — idle, kernel, and user time (kernel time **includes** idle time, it's not a separate exclusive category); total = kernel + user, busy % = `1 - idle / (kernel + user)`.
+- Fixed value: `num_cpu`.
+
+### mem usage — `"mem"`
+- Linux: `memfree`, `memavailable`, `buffers`, `cached` (unit kB), the same set `xosview` uses.
+- Fixed value: `memtotal`.
+
+### harddisk utilization — `"hd"`
+- `argument`: path to the mount point or drive.
+- Measures disk **space** usage, not I/O activity/busy-time — simpler, stable, matches an "alert at 90% full" use case; I/O `%util` would need interval-sampled `/proc/diskstats`, and a single instantaneous read isn't meaningful there.
+- Reports free/available space (unit MB). Fixed value: total size.
+
+### ping latency — `"ping"`
+- `argument`: target IP or DNS name, plus a human-friendly description of the host.
+- Measured via real ICMP echo, not a TCP connect probe — some target devices (e.g. GigE Vision cameras) are UDP-only with no TCP service to connect to; ICMP works at the IP layer regardless of what the target speaks above it.
+- Unprivileged ICMP requires a one-time host config, not a binary capability — see `README.md`'s "System requirements for `ping latency` sensors" (`net.ipv4.ping_group_range` sysctl). No change needed to the `beacon` binary or its deployment artifact.
+- Reports response time (unit ms).
+
+### uptime — `"uptime"`
+- No argument, no fixed values.
+- Reports system uptime in seconds (not days — dashboard formats as needed). Linux: `/proc/uptime`'s first field. Windows: `GetTickCount64()` converted to seconds — not the older 32-bit `GetTickCount()`, which wraps around after ~49.7 days.
+
+### log — `"log"`
+- `argument`: a file glob pattern (may match several files, e.g. `app.log`, `app-2026-07-04.log`, `app-2026-07-05.log`), a human-friendly description, and a configurable list of keywords to count (not fixed to "error"/"warning" — lets users watch for app-specific tags).
+- Windowing: among files matching the glob, only the **newest** one (highest mtime) is "current" — older matches are ignored, not aggregated. The sensor incrementally reads only newly-appended lines from the current file (tracked by byte offset, not re-scanned from the start each pass) and keeps a running per-keyword count. When a *different* file becomes the newest match (rotation), that's a new current file: counts reset to 0 and reading starts fresh from its beginning. Net effect: the count is "matches since this file became active," so the effective window rides along with whatever rotation policy is already in place (daily rotation → up to ~24h, hourly → up to ~1h, size-based → variable) — no artificial fixed clock window or timestamp bucketing needed.
+- Matching: case-insensitive substring match per line against each keyword — log formats aren't consistent about capitalization, so case-insensitive avoids silently under-counting.
+
+## Measurement protocol
+
+Wire message design for carrying sensor values from sensor clients to dashboard servers, once ping/pong (above) has confirmed a peer reachable. Extends the existing ping/pong envelope (MessagePack, magic-prefixed) rather than inventing a separate wire format, so there's one dispatch point on the receiving end instead of trial-decoding against multiple formats.
+
+**Envelope** (shared by all message kinds, including ping/pong): `type` (`"ping"` | `"pong"` | `"manifest"` | `"measurement"` | `"ack"`), `name`, `client_id`, `time` — unchanged from ping/pong's existing shape — plus a type-specific payload for `manifest`/`measurement`/`ack` (ping/pong carry none).
+
+**`manifest`** — one message *per sensor* (not batched — see sizing note below), sent once per confirmed dashboard peer and re-sent on the same trigger as re-registration (peer becomes unknown again), plus on-demand (see `ack` below). Payload: `key` (the sensor's config key — distinct from the envelope's `name`, which identifies the instance, not the sensor), `type`, `unit`, `argument` (if the type has one), and `fixed` (a small map of one-time context values, e.g. `ncpu`, `total` — see field-key table below). Sizing: a single batched manifest covering many sensors (e.g. 12 `ping` + several `hd` entries) was estimated at ~1400-1500 bytes — at or over a standard 1500-byte Ethernet MTU, risking IP fragmentation on a message with no independent-packet-loss tolerance, over paths (embedded/camera devices) where fragmented UDP is often unreliable. Since `manifest` is sent rarely (not every report cycle, unlike `measurement`), the "batch to cut packet count" tradeoff doesn't apply, so it's split one-per-sensor instead.
+
+**`measurement`** — one combined message per report cycle: all of an instance's configured sensors' current readings batched into a single message per `measure_interval_seconds` tick (they already share one interval, and batching here — unlike `manifest` — actually cuts UDP traffic without a sizing risk, since a full measurement payload across many sensors was estimated at only ~700-900 bytes). Payload: a map from sensor `key` to that sensor's current named values, e.g. `{"cpu0": {"l1": 0.2, "l5": 0.3, "l15": 0.1}, "disk1": {"free": 12000}}` — generic named-value maps rather than a rigid per-type struct.
+
+Field keys are shortened on the wire (short but still unique/derivable from the long name, not opaque codes needing a lookup table) — `manifest`'s `unit`/`fixed` entries use the same keys, so a manifest and the measurements it describes always share one vocabulary:
+- `cpu`: `l1`/`l5`/`l15` (Linux 1/5/15-minute load); `idle`/`kern`/`user` (Windows); fixed: `ncpu`
+- `mem`: `free`/`avail`/`buf`/`cache`; fixed: `total`
+- `hd`: `free`/`avail`; fixed: `total`
+- `ping`: `rtt`
+- `uptime`: `secs`
+- `log`: **not** abbreviated — its keys are the user's own configured keywords (e.g. `"error"`, `"panic"`), meaningful labels chosen by the user rather than internal field names, so shortening them would destroy their meaning
+
+**`ack`** — dashboard's reply to a received `measurement`. Primarily a liveness signal (matches the existing "checks the latest received acknowledgement per server; evicts a server when its last ack was too old" control flow), same role pong plays for ping/pong. It also doubles as the recovery signal for a missing `manifest`: payload is two lists of sensor keys from the just-processed measurement — `ok` (already had a manifest, recorded) and `unknown` (no manifest on file, value dropped for this cycle, not buffered). On receiving `unknown` keys, the sensor client re-sends `manifest` for exactly those keys — targeted, on-demand retransmission rather than blind periodic resending or dashboard-side buffering. This is how a lost one-shot `manifest` packet self-heals, within roughly two round trips: measurement (unknown) → ack flags it → manifest resent → next measurement recognized → ack moves it to `ok`.
+
+**Eviction threshold**: default 5 missed acks/measurements before eviction (configurable, per the sensor control-flow's existing "a configurable number of tries"/"too old" wording), applied symmetrically — a sensor drops a dashboard after 5 consecutive un-acked measurements, and a dashboard drops a sensor after 5 consecutive report intervals with no measurement received.
+
 ## Sensor clients
 
 - maintain a list of registered dashboard servers

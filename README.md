@@ -11,6 +11,25 @@ just build
 
 If the config path doesn't exist, `beacon` creates it with placeholder values and exits — edit the file and rerun. If no path is given, it looks for `beacon.json` in the current directory.
 
+## System requirements for `ping latency` sensors
+
+A `ping latency` sensor (see the `sensors` field below) sends real ICMP echo requests, which normally requires root or `CAP_NET_RAW`. Rather than granting that to the `beacon` binary itself, this project relies on Linux's unprivileged "ping socket" support: a one-time host configuration change, not a per-binary/per-deploy step.
+
+On the host(s) running sensors with a `ping latency` type, allow unprivileged ICMP echo for the user/group `beacon` runs as:
+
+```
+sudo sysctl -w net.ipv4.ping_group_range="<gid> <gid>"
+```
+
+Replace `<gid> <gid>` with the numeric group ID `beacon` runs as (repeated), or widen the range to cover more groups as needed. To persist across reboots, add it to `/etc/sysctl.d/`:
+
+```
+echo 'net.ipv4.ping_group_range = <gid> <gid>' | sudo tee /etc/sysctl.d/99-beacon-ping.conf
+sudo sysctl --system
+```
+
+Why this over `setcap cap_net_raw+ep ./beacon`: the sysctl is a one-time system setting, whereas a file capability is attached to the binary itself and has to be reapplied after every rebuild/redeploy. This only matters if you actually configure a `ping latency` sensor — `cpu load`, `mem usage`, and `harddisk utilization` sensors, and dashboard mode, need no special privileges.
+
 ## Config file fields
 
 | Field | Required | Notes |

@@ -4,8 +4,8 @@
     "stun1.l.google.com:19302"
   ],
   "users": [
-    { "username": "sensor-livingroom", "password": "" },
-    { "username": "dashboard-main", "password": "" }
+    { "username": "sensor1", "password": "" },
+    { "username": "dashboard1", "password": "" }
   ],
   "timezone": "Europe/Oslo",
   "logging": { "enabled": true, "level": "info", "max_files": 5 },
