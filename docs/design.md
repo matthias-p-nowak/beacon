@@ -80,7 +80,7 @@ Ping/pong messages are prefixed with a fixed magic byte marker before the Messag
 Sensor implementations are OS-dependent (separate Linux/Windows source, conditional compilation). Two principles apply across all types:
 
 - **Value scale**: each type reports in whatever unit is natural for it (load-average, kB, MB, ms, seconds) — not normalized to a uniform 0-100 scale. A dashboard type's `projection` bounds are interpreted per-type accordingly.
-- **Raw values, dashboard normalizes**: a sensor sends raw/absolute measured values, plus a small set of "fixed" context values once (not on every measurement) — e.g. CPU sends `num_cpu` once, harddisk sends total size once. Percentage/utilization math is the dashboard's responsibility, not precomputed sensor-side. The `log` type is the exception (see below) — a keyword count is meaningless without a time window baked in somewhere, and that window lives in the sensor, not the dashboard.
+- **Raw values, dashboard normalizes**: a sensor sends raw/absolute measured values, plus a small set of "fixed" context values once (not on every measurement) — e.g. CPU sends `num_cpu` once, harddisk sends total size once. Percentage/utilization math is the dashboard's responsibility, not precomputed sensor-side. Two exceptions: the `log` type (see below) — a keyword count is meaningless without a time window baked in somewhere, and that window lives in the sensor, not the dashboard — and `harddisk utilization`, which also sends a precomputed used-percentage alongside its raw values, since the underlying system-stats library already computes it for free.
 
 Each sensor's config `type` has a short form and, on Linux/Windows, an internal implementation identifier (Linux: `-l` suffix, Windows: `-w` suffix, e.g. `cpu-l`/`cpu-w`) and sends a general description of itself alongside the configured server's OS and fixed values.
 
@@ -96,7 +96,7 @@ Each sensor's config `type` has a short form and, on Linux/Windows, an internal 
 ### harddisk utilization — `"hd"`
 - `argument`: path to the mount point or drive.
 - Measures disk **space** usage, not I/O activity/busy-time — simpler, stable, matches an "alert at 90% full" use case; I/O `%util` would need interval-sampled `/proc/diskstats`, and a single instantaneous read isn't meaningful there.
-- Reports free/available space (unit MB). Fixed value: total size.
+- Reports free/available space (unit MB), plus a precomputed used-percentage (exception to the raw-values-only principle above). Fixed value: total size.
 
 ### ping latency — `"ping"`
 - `argument`: target IP or DNS name, plus a human-friendly description of the host.
@@ -113,6 +113,20 @@ Each sensor's config `type` has a short form and, on Linux/Windows, an internal 
 - Windowing: among files matching the glob, only the **newest** one (highest mtime) is "current" — older matches are ignored, not aggregated. The sensor incrementally reads only newly-appended lines from the current file (tracked by byte offset, not re-scanned from the start each pass) and keeps a running per-keyword count. When a *different* file becomes the newest match (rotation), that's a new current file: counts reset to 0 and reading starts fresh from its beginning. Net effect: the count is "matches since this file became active," so the effective window rides along with whatever rotation policy is already in place (daily rotation → up to ~24h, hourly → up to ~1h, size-based → variable) — no artificial fixed clock window or timestamp bucketing needed.
 - Matching: case-insensitive substring match per line against each keyword — log formats aren't consistent about capitalization, so case-insensitive avoids silently under-counting.
 
+## Sensor implementation
+
+How each sensor type above actually reads its value on Linux/Windows.
+
+**`cpu`/`mem`/`hd`/`uptime` — `github.com/shirou/gopsutil`**, chosen over hand-rolled `/proc`-parsing + `golang.org/x/sys/windows` syscalls after confirming it exposes the raw values these types need, not just precomputed percentages: `load.Avg()` (Linux) returns `Load1`/`Load5`/`Load15` straight from `/proc/loadavg`; `mem.VirtualMemory()` returns `Total`/`Free`/`Available`/`Buffers`/`Cached`, the same raw `/proc/meminfo` fields hand-parsing would produce; `disk.Usage(path)` returns raw `Free`/`Total` alongside a precomputed `UsedPercent`; `host.Uptime()` returns seconds directly. This removes essentially all per-OS conditional-compilation code for these four types — it's the project's first real dependency beyond `msgpack` (a step away from the hand-rolled-everything style used for STUN), so pin a specific version given `gopsutil`'s history of breaking changes across v2→v3→v4.
+- `cpu`: Linux via `load.Avg()`; Windows via `cpu.Times()` (idle/kernel/user, matching the `GetSystemTimes`-derived fields in Sensor types above). `ncpu` (fixed) is `runtime.NumCPU()` — Go stdlib, no OS-specific call at all.
+- `mem`: `mem.VirtualMemory()` on both platforms; `Buffers`/`Cached` are Linux-only fields (zero/absent on Windows, matching the Linux-specific field list above). Fixed: `Total` from the same call.
+- `hd`: `disk.Usage(path)` on both platforms, including its `UsedPercent` (per the exception noted in Sensor types).
+- `uptime`: `host.Uptime()` on both platforms.
+
+**`ping` — `golang.org/x/net/icmp`** unprivileged ping socket: matches the `net.ipv4.ping_group_range` sysctl approach on Linux (see README.md's "System requirements for `ping latency` sensors"); on Windows, ICMP echo via `IcmpSendEcho`/`IcmpSendEcho2` is unprivileged by default, no equivalent host setup needed there. Rejected: shelling out to the system `ping` binary and parsing its stdout — output format varies across OS/locale/implementation (busybox vs. iputils vs. Windows' `ping.exe`), fragile for no benefit over a proper library call.
+
+**`log` — hand-rolled tailer, polling on `measure_interval_seconds`** (not event-driven): when the interval elapses, find the current (newest-by-mtime) matching file, scan from the last known byte offset to end-of-file, case-insensitive substring-match each configured keyword against the new lines, then update the stored offset (and mtime/size, to detect rotation — a different newest file or the size going backwards resets the offset to 0). No dependency; matches the `tail -F`-style behavior in Sensor types exactly, since the multi-glob "pick newest" + reset-on-rotation policy isn't something an off-the-shelf tailer does out of the box anyway. Rejected: `github.com/hpcloud/tail` (would still need the same custom glob/pick-newest/reset-on-rotation logic on top, only saving the trivial "read new lines since last offset" part) and `fsnotify`-driven watching (overkill given the measurement is only reported once per interval regardless, so reacting to file changes immediately buys nothing).
+
 ## Measurement protocol
 
 Wire message design for carrying sensor values from sensor clients to dashboard servers, once ping/pong (above) has confirmed a peer reachable. Extends the existing ping/pong envelope (MessagePack, magic-prefixed) rather than inventing a separate wire format, so there's one dispatch point on the receiving end instead of trial-decoding against multiple formats.
@@ -126,7 +140,7 @@ Wire message design for carrying sensor values from sensor clients to dashboard 
 Field keys are shortened on the wire (short but still unique/derivable from the long name, not opaque codes needing a lookup table) — `manifest`'s `unit`/`fixed` entries use the same keys, so a manifest and the measurements it describes always share one vocabulary:
 - `cpu`: `l1`/`l5`/`l15` (Linux 1/5/15-minute load); `idle`/`kern`/`user` (Windows); fixed: `ncpu`
 - `mem`: `free`/`avail`/`buf`/`cache`; fixed: `total`
-- `hd`: `free`/`avail`; fixed: `total`
+- `hd`: `free`/`avail`/`pct` (`pct` is the exception noted in Sensor types above — a precomputed used-percentage sent alongside the raw values); fixed: `total`
 - `ping`: `rtt`
 - `uptime`: `secs`
 - `log`: **not** abbreviated — its keys are the user's own configured keywords (e.g. `"error"`, `"panic"`), meaningful labels chosen by the user rather than internal field names, so shortening them would destroy their meaning
